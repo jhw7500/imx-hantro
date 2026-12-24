@@ -9,6 +9,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ARTIFACT="$HERE/vc8000e/hantro_vc8000e_ext.ko"
 DEST_REL="dist/pim/opt/pim/driver/hantro_vc8000e_ext.ko"
 BUILD_HINT="./make-for-imx8"
+# .ko 에 들어가는 파일(git pathspec). 문서와 빌드가 만드는 파일은 넣지 않는다.
+INPUTS=(':(glob)vc8000e/*.c' ':(glob)vc8000e/*.h' vc8000e/Kbuild Makefile make-for-imx8)
 
 PIM_PACKAGE_DIR="${PIM_PACKAGE_DIR:-}"
 if [ -z "$PIM_PACKAGE_DIR" ] && [ -f "$HERE/.env" ]; then
@@ -34,6 +36,9 @@ update_bin.sh — hantro_vc8000e_ext.ko 를 pim-package 배포 트리에 복사�
 매니페스트 갱신은 pim-package 의 tools/verify_binaries.py --update 를 불러
 sha256/size/mode/arch 를 실측 기입하고 source.commit 을 이 저장소 HEAD 로 맞춘다.
 그 도구는 이미 등록된 경로만 갱신하므로, 처음 들일 때는 pim-package 쪽에서 항목을 먼저 만든다.
+빌드 소스에 커밋하지 않은 변경이 있거나 산출물이 소스보다 새것이 아니면, HEAD 에서 빌드했다고
+볼 수 없으므로 복사하기 전에 멈춘다. 배포 트리의 파일과 내용이 같고 매니페스트에도 그 sha256 이
+있으면 출처 커밋을 다시 적지 않으므로 확인하지 않는다. --no-manifest 도 확인하지 않는다.
 USAGE
 }
 
@@ -73,10 +78,33 @@ sys.exit(0 if any(e.get("path") == sys.argv[2] for e in entries) else 1)
 PY
 fi
 
-# 내용이 그대로면 출처 커밋도 건드리지 않는다.
+# 배포한 것과 내용이 같고 매니페스트에도 그 sha256 이 있으면 출처 커밋도 건드리지 않는다.
+# --no-manifest 로 복사만 해 둔 .ko 는 매니페스트에 없으므로 그대로라고 보지 않는다.
+# 그러지 않으면 새 바이너리가 옛 커밋과 짝지어진다.
 changed=1
 if [ -f "$dest" ] && cmp -s "$ARTIFACT" "$dest"; then
-    changed=0
+    sha="$(sha256sum "$ARTIFACT" | cut -d' ' -f1)"
+    if [ "$update_manifest" -eq 0 ] || grep -qF "\"sha256\": \"$sha\"" "$manifest"; then
+        changed=0
+    fi
+fi
+
+# HEAD 를 기록할 참이면 산출물을 HEAD 의 소스로 빌드했다고 볼 수 있는지 복사 전에 본다. 기준은 make 와
+# 같은 파일 시각이다. git 은 내용이 달라진 파일만 새로 쓰므로, 빌드 뒤에 그 소스를
+# 커밋했거나 문서만 커밋했으면 통과한다.
+if [ "$changed" -eq 1 ] && [ "$update_manifest" -eq 1 ]; then
+    edited="$(git -C "$HERE" -c core.quotePath=false status --porcelain --untracked-files=all -- "${INPUTS[@]}")" \
+        || die "git 상태를 읽지 못해 기록할 커밋을 정할 수 없다: $HERE (복사만 하려면 --no-manifest)"
+    [ -z "$edited" ] || die "빌드 소스에 커밋하지 않은 변경이 있다. 커밋한 뒤 다시 실행한다 (복사만 하려면 --no-manifest):
+$edited"
+    found=0
+    while IFS= read -r -d '' src; do
+        found=1
+        [ "$ARTIFACT" -nt "$HERE/$src" ] \
+            || die "빌드 산출물이 $src 보다 새것이 아니다 - HEAD 의 소스로 빌드했다고 볼 수 없다: $ARTIFACT
+다시 빌드한다: $BUILD_HINT clean && $BUILD_HINT (복사만 하려면 --no-manifest)"
+    done < <(git -C "$HERE" ls-files -z -- "${INPUTS[@]}")
+    [ "$found" -eq 1 ] || die "추적하는 빌드 소스가 없다: $HERE"
 fi
 
 cp "$ARTIFACT" "$dest"
@@ -90,6 +118,7 @@ verify_args=(--update "$DEST_REL")
 if [ "$changed" -eq 1 ]; then
     commit="$(git -C "$HERE" rev-parse --short=7 HEAD)"
     verify_args+=(--set-commit "$commit")
+    # 빌드 소스의 변경은 위에서 막았다. 그 밖의 변경은 막지 않고 보여만 준다.
     dirty="$(git -C "$HERE" status --porcelain)"
     if [ -n "$dirty" ]; then
         {
